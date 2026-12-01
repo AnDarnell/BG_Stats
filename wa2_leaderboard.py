@@ -120,7 +120,7 @@ class LeaderboardServices:
     stats_rows_by_player: Callable[..., Any]
     stats_sort_key: Callable[..., Any]
     twitch_get_live_streams: Callable[..., Any]
-    yt_fetch_subscribers: Callable[..., Any]
+    yt_fetch_channels: Callable[..., Any]
     fetch_cached_server_top10_bundle: Callable[..., Any]
     fetch_single_game_mmr_drops: Callable[..., Any]
     server_top10_regions: tuple[str, ...]
@@ -144,7 +144,7 @@ def render_leaderboard(services: LeaderboardServices):
     _stats_rows_by_player = services.stats_rows_by_player
     _stats_sort_key = services.stats_sort_key
     _twitch_get_live_streams = services.twitch_get_live_streams
-    _yt_fetch_subscribers = services.yt_fetch_subscribers
+    _yt_fetch_channels = services.yt_fetch_channels
     fetch_cached_server_top10_bundle = services.fetch_cached_server_top10_bundle
     fetch_single_game_mmr_drops = services.fetch_single_game_mmr_drops
     SERVER_TOP10_REGIONS = services.server_top10_regions
@@ -185,7 +185,7 @@ def render_leaderboard(services: LeaderboardServices):
         _plinks = _sb_fetch_player_links()
         _twitch_svg = twitch_svg(12, "vertical-align:middle;margin-left:4px;")
         _yt_svg     = youtube_svg(12, "vertical-align:middle;margin-left:4px;")
-        _live_players = {s["player"].lower(): s["twitch_url"] for s in _twitch_get_live_streams()}
+        _live_players = st.session_state.get("lb_live_players", {})
         _hover_bx, _hover_by = _sb_load_regression("ALL")
 
         def row_html(i, r):
@@ -289,15 +289,35 @@ def render_leaderboard(services: LeaderboardServices):
 
     _lb_season_options = sorted(SEASONS.keys(), reverse=True)
     _lb_season_index = _lb_season_options.index(CURRENT_SEASON) if CURRENT_SEASON in _lb_season_options else 0
-    _lb_season = st.selectbox(
-        "Leaderboard season",
-        options=_lb_season_options,
-        format_func=lambda s: f"Season {s}" + (" (current)" if SEASONS[s]["end"] is None else ""),
-        index=_lb_season_index,
-        key="lb_season_selector",
-        label_visibility="collapsed",
-        width=220,
+    _season_selector_col, _season_spacer_col, _latest_updates_col = st.columns(
+        [1, 3, 1], vertical_alignment="center"
     )
+    with _season_selector_col:
+        _lb_season = st.selectbox(
+            "Leaderboard season",
+            options=_lb_season_options,
+            format_func=lambda s: f"Season {s}" + (" (current)" if SEASONS[s]["end"] is None else ""),
+            index=_lb_season_index,
+            key="lb_season_selector",
+            label_visibility="collapsed",
+            width=220,
+        )
+    with _latest_updates_col:
+        with st.popover(
+            "🔨 Latest updates",
+            use_container_width=True,
+            width=544,
+            key="lb_latest_updates",
+        ):
+            st.markdown(
+                "- Players that have historically finished top 1 on any server now have a 🏆 next to their name. "
+                "Historical achievements (top 1/10/25/50/100 leaderboard finishes) can now be seen on each player profile.\n\n"
+                "- There is also a leaderboard for the most top 1 finishes and another for top 25 finishes further down. "
+                "The player with the most top 1 finishes is highlighted with a 👑.\n\n"
+                "- A leaderboard for the highest all-time MMR reached has also been added. Note that CN has higher historical "
+                "MMR numbers due to its seasonal reset system, which was removed recently.\n\n"
+                "Any ideas or feedback are greatly appreciated! Contact info can be found under the Info/Explanation tab."
+            )
     st.markdown(
         f"<p style='color:#ccc;font-size:1.0rem;font-weight:600;margin:0.3rem 0 0.1rem;'>Leaderboards: Season {_lb_season} <span style='color:#666;font-size:0.75rem;font-weight:400;'>(Players are added when first searched, if eligible)</span></p>",
         unsafe_allow_html=True
@@ -382,7 +402,7 @@ def render_leaderboard(services: LeaderboardServices):
             f"</div></div>"
         )
 
-    _server_toggle_col, _patch_notes_col, _updates_col = st.columns(
+    _server_toggle_col, _patch_notes_col, _card_library_col = st.columns(
         [3, 1, 1],
         gap="small",
         vertical_alignment="center",
@@ -409,22 +429,23 @@ def render_leaderboard(services: LeaderboardServices):
                     use_container_width=True,
                     key="lb_patch_notes",
                 )
-    with _updates_col:
-        with st.popover(
-            "🔨 Latest updates",
+    with _card_library_col:
+        st.link_button(
+            "🃏 S15 Card Library",
+            "https://andarnell.github.io/BG_Card_Library/",
             use_container_width=True,
-            width=544,
-            key="lb_latest_updates",
-        ):
-            st.markdown(
-                "- Players that have historically finished top 1 on any server now have a 🏆 next to their name. "
-                "Historical achievements (top 1/10/25/50/100 leaderboard finishes) can now be seen on each player profile.\n\n"
-                "- There is also a leaderboard for the most top 1 finishes and another for top 25 finishes further down. "
-                "The player with the most top 1 finishes is highlighted with a 👑.\n\n"
-                "- A leaderboard for the highest all-time MMR reached has also been added. Note that CN has higher historical "
-                "MMR numbers due to its seasonal reset system, which was removed recently.\n\n"
-                "Any ideas or feedback are greatly appreciated! Contact info can be found under the Info/Explanation tab."
-            )
+            key="lb_card_library",
+        )
+    _lb_loading_placeholder = st.empty()
+    _lb_loading_placeholder.markdown(
+        "<div style='display:flex;align-items:center;gap:0.55rem;color:#c4a985;margin:0.35rem 0 0.7rem;'>"
+        "<svg width='18' height='18' viewBox='0 0 20 20' aria-hidden='true'>"
+        "<circle cx='10' cy='10' r='8' fill='none' stroke='#5a4432' stroke-width='3'/>"
+        "<path d='M10 2a8 8 0 0 1 8 8' fill='none' stroke='#d4a843' stroke-width='3' stroke-linecap='round'>"
+        "<animateTransform attributeName='transform' type='rotate' from='0 10 10' to='360 10 10' dur='0.8s' repeatCount='indefinite'/>"
+        "</path></svg>Loading leaderboards...</div>",
+        unsafe_allow_html=True,
+    )
     if _lb_season == CURRENT_SEASON and st.session_state.get("lb_show_server_top10"):
         try:
             _server_top10_bundle = fetch_cached_server_top10_bundle(10)
@@ -522,10 +543,29 @@ def render_leaderboard(services: LeaderboardServices):
     _row0 = st.columns(2)
     _t0, _it0, _fm0, _tp0, *_rst0 = lists[0]
     render_list(_row0[0], _t0, _it0, _fm0, _tp0, asterisk_tip=_rst0[0] if _rst0 else None)
-
-    # ── Live streams (höger, rad 0) ────────────────────────────────────
-    _live_streams_lb = _twitch_get_live_streams()
     _live_col = _row0[1]
+    st.markdown("<hr class='lb-row-divider lb-row-divider-top'>", unsafe_allow_html=True)
+
+    # Live panel is populated after the main lists.
+
+    # ── Återstående listor i par (vänster/höger per rad) ───────────────
+    for _i in range(0, len(lists) - 1, 2):
+        _pair = st.columns(2)
+        _li, _ri = _i + 1, _i + 2
+        _t, _it, _fm, _tp, *_rst = lists[_li]
+        render_list(_pair[0], _t, _it, _fm, _tp, asterisk_tip=_rst[0] if _rst else None)
+        if _ri < len(lists):
+            _t, _it, _fm, _tp, *_rst = lists[_ri]
+            render_list(_pair[1], _t, _it, _fm, _tp, asterisk_tip=_rst[0] if _rst else None)
+        st.markdown("<hr class='lb-row-divider lb-row-divider-paired'>", unsafe_allow_html=True)
+
+    _lb_loading_placeholder.empty()
+
+    # Render the Twitch panel after the main leaderboard lists.
+    _live_streams_lb = _twitch_get_live_streams()
+    st.session_state["lb_live_players"] = {
+        stream["player"].lower(): stream["twitch_url"] for stream in _live_streams_lb
+    }
     if "lb_live_sort" not in st.session_state:
         st.session_state["lb_live_sort"] = "mmr"
     _live_sort_key = st.session_state["lb_live_sort"]
@@ -626,81 +666,10 @@ def render_leaderboard(services: LeaderboardServices):
         st.session_state["lb_live_sort"] = "viewers" if _live_sort_key == "mmr" else "mmr"
         st.rerun(scope="fragment")
 
-    st.markdown("<hr class='lb-row-divider lb-row-divider-top'>", unsafe_allow_html=True)
-
-    # ── Återstående listor i par (vänster/höger per rad) ───────────────
-    for _i in range(0, len(lists) - 1, 2):
-        _pair = st.columns(2)
-        _li, _ri = _i + 1, _i + 2
-        _t, _it, _fm, _tp, *_rst = lists[_li]
-        render_list(_pair[0], _t, _it, _fm, _tp, asterisk_tip=_rst[0] if _rst else None)
-        if _ri < len(lists):
-            _t, _it, _fm, _tp, *_rst = lists[_ri]
-            render_list(_pair[1], _t, _it, _fm, _tp, asterisk_tip=_rst[0] if _rst else None)
-        st.markdown("<hr class='lb-row-divider lb-row-divider-paired'>", unsafe_allow_html=True)
-
-    # ── Sista raden: YouTube (vänster) + First to Xk (höger) ──────────
     _final_row = st.columns(2)
+    _yt_col = _final_row[0]
 
-    # ── YouTube leaderboard ────────────────────────────────────────────
-    _yt_subs = _yt_fetch_subscribers()
-    _yt_svg = youtube_svg(11, "vertical-align:middle;margin-right:5px;")
-    _next_col = _final_row[0]
-    _next_col.markdown(
-        f"<div style='color:#8a8a8a;font-size:0.85rem;text-transform:uppercase;"
-        f"letter-spacing:0.08em;margin:0.25rem 0 0.45rem;font-weight:600;'>"
-        f"{_yt_svg}Most subscribers</div>",
-        unsafe_allow_html=True,
-    )
-
-    def _yt_row_html(yi, y):
-        y_color  = "#d4a843" if yi == 1 else "#bfc4c8" if yi == 2 else "#b57a4a" if yi == 3 else "#8a8a8a"
-        y_url    = html.escape(y["youtube_url"])
-        subs     = y["subscribers"]
-        subs_fmt = f"{subs/1_000_000:.1f}M" if subs >= 1_000_000 else f"{subs/1_000:.1f}k" if subs >= 1_000 else str(subs)
-        return (
-            f"<div style='display:flex;justify-content:space-between;"
-            f"border:1px solid #1e1e1e;background:#121212;border-radius:4px;"
-            f"padding:0.35rem 0.5rem;margin-bottom:0.25rem;'>"
-            f"<span style='color:{y_color};font-weight:700'>{yi}. "
-            f"<a href='{y_url}' target='_blank' style='color:inherit;text-decoration:none;' "
-            f"onmouseover=\"this.style.textDecoration='underline'\" "
-            f"onmouseout=\"this.style.textDecoration='none'\">{y['player']}</a>"
-            f"{_country_flag(y.get('nationality',''))}"
-            f"<a href='{y_url}' target='_blank' style='margin-left:5px;'>"
-            f"{youtube_svg(11)}"
-            f"</a>"
-            f"</span>"
-            f"<span style='color:{y_color};font-weight:700'>{subs_fmt}<span style='color:#555;font-size:0.78em;margin-left:3px;'>subs</span></span>"
-            f"</div>"
-        )
-
-    _yt_empty_row = "<div style='display:flex;border:1px solid #1e1e1e;background:#121212;border-radius:4px;padding:0.35rem 0.5rem;margin-bottom:0.25rem;'><span style='color:#1e1e1e;'>—</span></div>"
-    for _yi, _y in enumerate(_yt_subs[:5], 1):
-        _next_col.markdown(_yt_row_html(_yi, _y), unsafe_allow_html=True)
-    for _ in range(max(0, 5 - len(_yt_subs))):
-        _next_col.markdown(_yt_empty_row, unsafe_allow_html=True)
-
-    _yt_more_rows = "".join(
-        _yt_row_html(_yi, _y)
-        for _yi, _y in enumerate(_yt_subs[5:10], 6)
-    )
-    if _yt_more_rows:
-        _next_col.markdown(
-            "<details class='lb-show-more'>"
-            "<div class='lb-more-rows'>" + _yt_more_rows + "</div>"
-            "<summary><span class='lb-more-label'>▼ Show more</span>"
-            "<span class='lb-less-label'>▲ Show less</span></summary>"
-            "</details>",
-            unsafe_allow_html=True,
-        )
-    else:
-        _next_col.markdown(
-            "<div class='lb-show-more'><span class='lb-show-more-disabled'>▼ Show more</span></div>",
-            unsafe_allow_html=True,
-        )
-
-    # ── First to Xk (dynamic milestone card) ──────────────────────────
+    # First to Xk selector and milestone list.
     st.markdown(
         "<style>label[for='lb_milestone']{"
         "color:#8a8a8a !important;font-size:0.85rem !important;"
@@ -739,3 +708,60 @@ def render_leaderboard(services: LeaderboardServices):
         tooltip=f"First players to reach {_milestone_k} MMR this season.",
         initial_rows=3,
     )
+
+    _yt_channels = _yt_fetch_channels()
+    _yt_svg = youtube_svg(11, "vertical-align:middle;margin-right:5px;")
+    _next_col = _yt_col
+    _next_col.markdown(
+        f"<div style='color:#8a8a8a;font-size:0.85rem;text-transform:uppercase;"
+        f"letter-spacing:0.08em;margin:0.25rem 0 0.45rem;font-weight:600;'>"
+        f"{_yt_svg}Most subscribers</div>",
+        unsafe_allow_html=True,
+    )
+
+    def _yt_row_html(yi, y):
+        y_color  = "#d4a843" if yi == 1 else "#bfc4c8" if yi == 2 else "#b57a4a" if yi == 3 else "#8a8a8a"
+        y_url    = html.escape(y["youtube_url"])
+        subs     = y["subscribers"]
+        subs_fmt = f"{subs/1_000_000:.1f}M" if subs >= 1_000_000 else f"{subs/1_000:.1f}k" if subs >= 1_000 else str(subs)
+        return (
+            f"<div style='display:flex;justify-content:space-between;"
+            f"border:1px solid #1e1e1e;background:#121212;border-radius:4px;"
+            f"padding:0.35rem 0.5rem;margin-bottom:0.25rem;'>"
+            f"<span style='color:{y_color};font-weight:700'>{yi}. "
+            f"<a href='{y_url}' target='_blank' style='color:inherit;text-decoration:none;' "
+            f"onmouseover=\"this.style.textDecoration='underline'\" "
+            f"onmouseout=\"this.style.textDecoration='none'\">{y['player']}</a>"
+            f"{_country_flag(y.get('nationality',''))}"
+            f"<a href='{y_url}' target='_blank' style='margin-left:5px;'>"
+            f"{youtube_svg(11)}"
+            f"</a>"
+            f"</span>"
+            f"<span style='color:{y_color};font-weight:700'>{subs_fmt}<span style='color:#555;font-size:0.78em;margin-left:3px;'>subs</span></span>"
+            f"</div>"
+        )
+
+    _yt_empty_row = "<div style='display:flex;border:1px solid #1e1e1e;background:#121212;border-radius:4px;padding:0.35rem 0.5rem;margin-bottom:0.25rem;'><span style='color:#1e1e1e;'>—</span></div>"
+    for _yi, _y in enumerate(_yt_channels[:5], 1):
+        _next_col.markdown(_yt_row_html(_yi, _y), unsafe_allow_html=True)
+    for _ in range(max(0, 5 - len(_yt_channels))):
+        _next_col.markdown(_yt_empty_row, unsafe_allow_html=True)
+
+    _yt_more_rows = "".join(
+        _yt_row_html(_yi, _y)
+        for _yi, _y in enumerate(_yt_channels[5:10], 6)
+    )
+    if _yt_more_rows:
+        _next_col.markdown(
+            "<details class='lb-show-more'>"
+            "<div class='lb-more-rows'>" + _yt_more_rows + "</div>"
+            "<summary><span class='lb-more-label'>▼ Show more</span>"
+            "<span class='lb-less-label'>▲ Show less</span></summary>"
+            "</details>",
+            unsafe_allow_html=True,
+        )
+    else:
+        _next_col.markdown(
+            "<div class='lb-show-more'><span class='lb-show-more-disabled'>▼ Show more</span></div>",
+            unsafe_allow_html=True,
+        )

@@ -26,6 +26,7 @@ from wa2_config import (
     CURRENT_SEASON,
     DEBUG,
     ENABLE_SESSION_TOPLISTS,
+    PLAYER_CACHE_TTL_MINUTES,
     SEASONS,
     TOPLIST_BACKEND,
     VALID_REGIONS,
@@ -33,6 +34,7 @@ from wa2_config import (
 from wa2_icons import twitch_link, youtube_link
 from wa2_rating import interp_with_extrap, load_rating_curve
 from wa2_player_data import WalliiUnavailableError
+from wa2_timing import timing
 
 
 @dataclass(frozen=True)
@@ -40,7 +42,6 @@ class ProfileServices:
     country_flag: Callable[..., Any]
     lb_stats_by_player: Callable[..., Any]
     mmr_milestones_after_tracking_start: Callable[..., Any]
-    save_opp_buckets: Callable[..., Any]
     sb_fetch_player_links: Callable[..., Any]
     sb_get_cached_games: Callable[..., Any]
     sb_load_regression: Callable[..., Any]
@@ -55,16 +56,53 @@ class ProfileServices:
     supabase_enabled: bool
 
 
-def _cache_profile_season(season, games, region, rank):
-    """Keep already visited profile seasons in this browser session."""
+def _profile_cache_key(player, requested_region, season):
+    return (str(player or "").lower(), str(requested_region or "").upper(), int(season))
+
+
+def _get_cached_profile_season(player, requested_region, season):
+    if season is None:
+        return None
+    cache = st.session_state.get("sp_profile_cache", {})
+    key = _profile_cache_key(player, requested_region, season)
+    cached = cache.get(key)
+    if not cached:
+        return None
+    cached_at = cached.get("cached_at")
+    if season == CURRENT_SEASON and (
+        cached_at is None
+        or datetime.now(timezone.utc).timestamp() - cached_at > PLAYER_CACHE_TTL_MINUTES * 60
+    ):
+        cache.pop(key, None)
+        return None
+    cache.pop(key, None)
+    cache[key] = cached
+    return cached
+
+
+def _cache_profile_season(player, requested_region, season, games, region, rank):
+    """Keep recent player-season results in this browser session."""
     cache = st.session_state.setdefault("sp_profile_cache", {})
-    cache[season] = {"games": games, "region": region, "rank": rank}
+    key = _profile_cache_key(player, requested_region, season)
+    cache.pop(key, None)
+    cache[key] = {
+        "games": games,
+        "region": region,
+        "rank": rank,
+        "cached_at": datetime.now(timezone.utc).timestamp(),
+    }
+    while len(cache) > 20:
+        cache.pop(next(iter(cache)))
 
 
 def _restore_previous_profile_season(message):
     """Return to the last working season if the newly selected one has no data."""
     previous = st.session_state.get("sp_previous_season")
-    cached = st.session_state.get("sp_profile_cache", {}).get(previous)
+    cached = _get_cached_profile_season(
+        st.session_state.get("sp_player"),
+        st.session_state.get("sp_requested_region", st.session_state.get("sp_region")),
+        previous,
+    )
     if not cached:
         return False
     st.session_state["sp_season"] = previous
@@ -83,11 +121,22 @@ def _compute_player_stats(games):
     return compute_player_stats(games, normalized_counts)
 
 
+@timing(label="PROFILE fetch_and_calculate")
+def _timed_fetch_and_calculate(fetch, player, region, season):
+    return fetch(player, region, season=season)
+
+
+@timing(label="PROFILE compute_and_upsert")
+def _timed_compute_and_upsert(upsert, player, region, games, season):
+    return upsert(player, region, games, season=season)
+
+
+@timing(label="PROFILE render_player_profile")
 def render_player_profile(sp_player, sp_region, services: ProfileServices):
+    _profile_requested_region = st.session_state.get("sp_requested_region", sp_region)
     _country_flag = services.country_flag
     _lb_stats_by_player = services.lb_stats_by_player
     _mmr_milestones_after_tracking_start = services.mmr_milestones_after_tracking_start
-    _save_opp_buckets = services.save_opp_buckets
     _sb_fetch_player_links = services.sb_fetch_player_links
     _sb_get_cached_games = services.sb_get_cached_games
     _sb_load_regression = services.sb_load_regression
@@ -102,7 +151,7 @@ def render_player_profile(sp_player, sp_region, services: ProfileServices):
     SUPABASE_ENABLED = services.supabase_enabled
 
     _sp_season = st.session_state.get("sp_season", CURRENT_SEASON)
-    _cached_profile = st.session_state.get("sp_profile_cache", {}).get(_sp_season)
+    _cached_profile = _get_cached_profile_season(sp_player, _profile_requested_region, _sp_season)
     if st.session_state.get("sp_games") is None and _cached_profile:
         st.session_state["sp_games"] = _cached_profile["games"]
         st.session_state["sp_region"] = _cached_profile["region"]
@@ -111,10 +160,9 @@ def render_player_profile(sp_player, sp_region, services: ProfileServices):
     if st.session_state.get("sp_games") is None:
         with st.spinner("Loading player profile..."):
             try:
-                st.session_state["sp_games"], st.session_state["sp_region"], st.session_state["sp_rank"] = fetch_and_calculate(sp_player, sp_region, season=_sp_season)
-                compute_and_upsert(sp_player, st.session_state["sp_region"], st.session_state["sp_games"], season=_sp_season)
-                _save_opp_buckets(sp_player, st.session_state["sp_region"], st.session_state["sp_games"])
-                _cache_profile_season(_sp_season, st.session_state["sp_games"], st.session_state["sp_region"], st.session_state["sp_rank"])
+                st.session_state["sp_games"], st.session_state["sp_region"], st.session_state["sp_rank"] = _timed_fetch_and_calculate(fetch_and_calculate, sp_player, sp_region, _sp_season)
+                _timed_compute_and_upsert(compute_and_upsert, sp_player, st.session_state["sp_region"], st.session_state["sp_games"], _sp_season)
+                _cache_profile_season(sp_player, _profile_requested_region, _sp_season, st.session_state["sp_games"], st.session_state["sp_region"], st.session_state["sp_rank"])
                 st.session_state.pop("sp_season_notice", None)
             except WalliiUnavailableError as e:
                 cached_games, cached_rank = None, None
@@ -134,12 +182,11 @@ def render_player_profile(sp_player, sp_region, services: ProfileServices):
                     st.session_state["sp_games"] = cached_games
                     st.session_state["sp_region"] = sp_region
                     st.session_state["sp_rank"] = cached_rank
-                    compute_and_upsert(
-                        sp_player, sp_region, cached_games, season=_sp_season
+                    _timed_compute_and_upsert(
+                        compute_and_upsert, sp_player, sp_region, cached_games, _sp_season
                     )
-                    _save_opp_buckets(sp_player, sp_region, cached_games)
                     _cache_profile_season(
-                        _sp_season, cached_games, sp_region, cached_rank
+                        sp_player, _profile_requested_region, _sp_season, cached_games, sp_region, cached_rank
                     )
                     cached_timestamp = cached_games[-1]["time"]
                     if cached_timestamp.endswith("Z"):
@@ -163,11 +210,10 @@ def render_player_profile(sp_player, sp_region, services: ProfileServices):
                         st.info(f"Not found in {sp_region} - retrying as {detected}...")
                         try:
                             st.session_state["sp_region"] = detected
-                            st.session_state["sp_games"], st.session_state["sp_region"], st.session_state["sp_rank"] = fetch_and_calculate(sp_player, detected, season=_sp_season)
+                            st.session_state["sp_games"], st.session_state["sp_region"], st.session_state["sp_rank"] = _timed_fetch_and_calculate(fetch_and_calculate, sp_player, detected, _sp_season)
                             sp_region = detected
-                            compute_and_upsert(sp_player, st.session_state["sp_region"], st.session_state["sp_games"], season=_sp_season)
-                            _save_opp_buckets(sp_player, detected, st.session_state["sp_games"])
-                            _cache_profile_season(_sp_season, st.session_state["sp_games"], st.session_state["sp_region"], st.session_state["sp_rank"])
+                            _timed_compute_and_upsert(compute_and_upsert, sp_player, st.session_state["sp_region"], st.session_state["sp_games"], _sp_season)
+                            _cache_profile_season(sp_player, _profile_requested_region, _sp_season, st.session_state["sp_games"], st.session_state["sp_region"], st.session_state["sp_rank"])
                             st.session_state.pop("sp_season_notice", None)
                         except Exception as e2:
                             if _restore_previous_profile_season(str(e2)):
@@ -299,7 +345,7 @@ def render_player_profile(sp_player, sp_region, services: ProfileServices):
                 if current_profile_season not in recent_seasons:
                     current_profile_season = CURRENT_SEASON
                 season_toggle = st.radio(
-                    "",
+                    "Season",
                     recent_seasons,
                     index=recent_seasons.index(current_profile_season),
                     format_func=lambda s: f"Season {s}",
@@ -310,6 +356,8 @@ def render_player_profile(sp_player, sp_region, services: ProfileServices):
                 if season_toggle != st.session_state.get("sp_season"):
                     current_season = st.session_state.get("sp_season", CURRENT_SEASON)
                     _cache_profile_season(
+                        sp_player,
+                        _profile_requested_region,
                         current_season,
                         st.session_state.get("sp_games", []),
                         st.session_state.get("sp_region", sp_region),
@@ -318,7 +366,7 @@ def render_player_profile(sp_player, sp_region, services: ProfileServices):
                     st.session_state["sp_previous_season"] = current_season
                     st.session_state["sp_requested_season"] = season_toggle
                     st.session_state["sp_season"] = season_toggle
-                    cached_season = st.session_state.get("sp_profile_cache", {}).get(season_toggle)
+                    cached_season = _get_cached_profile_season(sp_player, _profile_requested_region, season_toggle)
                     if cached_season:
                         st.session_state["sp_games"] = cached_season["games"]
                         st.session_state["sp_region"] = cached_season["region"]

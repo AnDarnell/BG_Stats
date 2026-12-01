@@ -17,11 +17,15 @@ import time
 import threading
 from functools import partial
 
+print("SCRIPT RUN", flush=True)
+_RUN_T0 = time.perf_counter()
+
 from wa2_config import (
     APP_VERSION, DEBUG, SEASONS, CURRENT_SEASON,
     THRESHOLD_BASE, THRESHOLD_INCREASE, VALID_REGIONS,
     DEFAULT_CSV_NAME, CSV_BY_REGION, MIN_GAMES_NEIGHBOR,
     ENABLE_SESSION_TOPLISTS, TOPLIST_BACKEND, PLAYER_STATS_TABLE, TOP_N,
+    PLAYER_CACHE_TTL_MINUTES,
 )
 from wa2_charts import (
     style_dark_axes, normalized_counts, norm_to_pct,
@@ -42,7 +46,7 @@ from wa2_icons import twitch_svg, youtube_svg, twitch_link, youtube_link
 from wa2_leaderboard import LeaderboardServices, render_leaderboard
 from wa2_integrations import (
     IntegrationServices, _fetch_patch_notes, _twitch_get_live_streams,
-    _yt_fetch_subscribers,
+    _yt_fetch_channels,
 )
 from wa2_profile import ProfileServices, render_player_profile
 from wa2_testing_views import TestingViewServices, render_testing_views
@@ -91,7 +95,7 @@ def _parse_iso_utc(ts):
 
 
 def _player_cache_fresh(last_fetched):
-    return dstats.is_cache_fresh(last_fetched, PLAYER_CACHE_TTL_HOURS)
+    return dstats.is_cache_fresh(last_fetched, PLAYER_CACHE_TTL_MINUTES / 60)
 
 
 def _season_tracking_start(season):
@@ -102,8 +106,6 @@ def _season_tracking_start(season):
 def _mmr_milestones_after_tracking_start(games, season):
     season_cfg = SEASONS.get(season, SEASONS[CURRENT_SEASON])
     return dstats.mmr_milestones_after_tracking_start(games, season_cfg["start"])
-
-PLAYER_CACHE_TTL_HOURS = 2
 
 # Helpers
 
@@ -131,6 +133,7 @@ def get_csv_for_region(region: str) -> Path:
 def go_home():
     st.session_state.pop("sp_player", None)
     st.session_state.pop("sp_region", None)
+    st.session_state.pop("sp_requested_region", None)
     st.session_state.pop("sp_games", None)
     st.session_state.pop("sp_rank", None)
     st.session_state.pop("h2h_games", None)
@@ -138,7 +141,6 @@ def go_home():
     st.session_state.pop("h2h_region", None)
     st.session_state.pop("h2h_error", None)
     st.session_state.pop("nb_result", None)
-    st.session_state.pop("sp_profile_cache", None)
     st.session_state.pop("sp_previous_season", None)
     st.session_state.pop("sp_season_notice", None)
 
@@ -147,6 +149,7 @@ _qp = st.query_params
 if "goto_player" in _qp:
     st.session_state["sp_player"] = _qp["goto_player"].lower()
     st.session_state["sp_region"] = _qp.get("goto_region", "EU")
+    st.session_state["sp_requested_region"] = st.session_state["sp_region"]
     season_param = _qp.get("goto_season", None)
     if isinstance(season_param, list):
         season_param = season_param[0] if season_param else None
@@ -162,7 +165,6 @@ if "goto_player" in _qp:
     st.session_state.pop("h2h_region", None)
     st.session_state.pop("h2h_error", None)
     st.session_state.pop("nb_result", None)
-    st.session_state.pop("sp_profile_cache", None)
     st.session_state.pop("sp_previous_season", None)
     st.session_state.pop("sp_season_notice", None)
     st.query_params.clear()
@@ -362,7 +364,6 @@ _PROFILE_SERVICES = ProfileServices(
     country_flag=_country_flag,
     lb_stats_by_player=_lb_stats_by_player,
     mmr_milestones_after_tracking_start=_mmr_milestones_after_tracking_start,
-    save_opp_buckets=_save_opp_buckets,
     sb_fetch_player_links=_sb_fetch_player_links,
     sb_get_cached_games=_sb_get_cached_games,
     sb_load_regression=_sb_load_regression,
@@ -406,10 +407,13 @@ if tabs[0].open:
                 st.session_state["search_count"]     = _count + 1
                 st.session_state["sp_player"] = player.strip().lower()
                 st.session_state["sp_region"] = region
+                st.session_state["sp_requested_region"] = region
                 st.session_state["sp_season"] = season_choice
                 st.session_state["sp_games"]  = None
                 st.session_state["sp_rank"]   = None
-                st.session_state.pop("sp_profile_cache", None)
+                st.session_state.get("sp_profile_cache", {}).pop(
+                    (player.strip().lower(), region.upper(), int(season_choice)), None
+                )
                 st.session_state.pop("sp_previous_season", None)
                 st.session_state.pop("sp_season_notice", None)
                 st.session_state.pop("h2h_games", None)
@@ -454,7 +458,7 @@ if tabs[0].open:
                     stats_rows_by_player=_stats_rows_by_player,
                     stats_sort_key=_stats_sort_key,
                     twitch_get_live_streams=partial(_twitch_get_live_streams, _INTEGRATION_SERVICES),
-                    yt_fetch_subscribers=partial(_yt_fetch_subscribers, _INTEGRATION_SERVICES),
+                    yt_fetch_channels=partial(_yt_fetch_channels, _INTEGRATION_SERVICES),
                     fetch_cached_server_top10_bundle=fetch_cached_server_top10_bundle,
                     server_top10_regions=SERVER_TOP10_REGIONS,
                     fetch_single_game_mmr_drops=_sb_fetch_single_game_mmr_drops,
@@ -664,6 +668,7 @@ if tabs[2].open:
         )
 
     plt.close("all")
+    print(f"TIMING total script run: {(time.perf_counter() - _RUN_T0) * 1000:.0f} ms", flush=True)
 
     # streamlit run wa2_app.py
     # streamlit run wa2_app.py --server.runOnSave true (auto-reload on save)
