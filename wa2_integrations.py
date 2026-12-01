@@ -202,7 +202,7 @@ def _fetch_patch_notes(n=5):
         result = []
         for a in articles:
             title = a.get("title", "")
-            if re.match(r'^\d{2,}\.\d+', title):
+            if re.match(r'^(?:Patch\s+)?\d{2,}\.\d+', title, re.IGNORECASE):
                 result.append({
                     "title": title,
                     "url": f"https://hearthstone.blizzard.com/en-us/news/{a['id']}/{a['slug']}"
