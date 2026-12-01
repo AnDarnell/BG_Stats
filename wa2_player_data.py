@@ -2,13 +2,14 @@
 
 import json
 import re
+import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Callable, Mapping
 from urllib.parse import urlencode
 
 import requests
-
+from wa2_config import USE_DIRECT_SUPABASE
 
 class WalliiUnavailableError(Exception):
     """Raised when Wallii cannot provide a response for a cached player."""
@@ -27,6 +28,7 @@ class PlayerDataServices:
     supabase_base: str
     supabase_headers_for_leaderboard: Callable[..., Mapping[str, str]]
     dlog: Callable[..., Any]
+    use_direct_supabase: bool = USE_DIRECT_SUPABASE
 
 
 def _merge_cached_and_fetched_snapshots(cached_snapshots, fetched_snapshots):
@@ -166,30 +168,8 @@ def _sb_save_snapshots(services, player_name, region, snapshots, current_rank=No
         timeout=10,
     ).raise_for_status()
 
-
-def fetch_and_calculate(services, player_name, region, season=None):
-    if season is None:
-        season = services.current_season
-    season_cfg = services.seasons[season]
-    season_start_str = season_cfg["start"]
-    season_end_str = season_cfg["end"]
-
-    if season != services.current_season:
-        if services.supabase_enabled:
-            cached, _, _ = _sb_get_cached_snapshots(services, player_name, region, season=season)
-            if cached and len(cached) >= 2:
-                return services.snapshots_to_games(cached, season_start_str=season_start_str), region, None
-        raise ValueError(f"No cached data found for season {season}.")
-
-    cached = None
-    cached_rank = None
-    if services.supabase_enabled:
-        cached, last_fetched, cached_rank = _sb_get_cached_snapshots(
-            services, player_name, region, season=season
-        )
-        if cached and len(cached) >= 2 and services.player_cache_fresh(last_fetched):
-            return services.snapshots_to_games(cached, season_start_str=season_start_str), region, cached_rank
-
+def _fetch_snapshots_scrape(player_name, region, cached):
+    """Legacy path: scrape wallii.gg's HTML. Kept as fallback."""
     headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
 
     def _fetch(region_name):
@@ -224,6 +204,135 @@ def fetch_and_calculate(services, player_name, region, season=None):
     snapshots_all = [snapshot for snapshot in snapshots_all if snapshot["game_mode"] == "0"]
     available_regions = list({snapshot["region"].upper() for snapshot in snapshots_all})
     snapshots = [snapshot for snapshot in snapshots_all if snapshot["region"].upper() == region.upper()]
+    return snapshots, available_regions
+
+
+_WALLII_PAGE_SIZE = 1000
+_WALLII_RETRIES = 3
+
+
+def _wallii_get(services, table, params):
+    """GET against Wallii's Supabase with retry/backoff."""
+    url = f"{services.supabase_base}/rest/v1/{table}"
+    last_error = None
+    for attempt in range(_WALLII_RETRIES):
+        try:
+            response = requests.get(
+                url,
+                headers=services.supabase_headers_for_leaderboard(),
+                params=params,
+                timeout=15,
+            )
+            if response.status_code == 429 or response.status_code >= 500:
+                raise requests.exceptions.HTTPError(f"HTTP {response.status_code}")
+            response.raise_for_status()
+            return response.json()
+        except requests.exceptions.RequestException as error:
+            last_error = error
+            if attempt < _WALLII_RETRIES - 1:
+                time.sleep(0.5 * (2 ** attempt))
+    raise WalliiUnavailableError("Can't reach Wallii.") from last_error
+
+
+def _wallii_lookup_player_ids(services, player_name):
+    """All player_ids whose name matches exactly, ignoring case.
+
+    players can hold several rows that differ only in case (e.g. 'XQN' and 'xqn'),
+    and only some of them have snapshots, so we query all of them.
+    """
+    escaped = player_name.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    rows = _wallii_get(services, "players", [
+        ("select", "player_id,player_name"),
+        ("player_name", f"ilike.{escaped}"),
+        ("limit", "20"),
+    ])
+    wanted = player_name.casefold()
+    return [
+        row["player_id"]
+        for row in rows
+        if str(row.get("player_name", "")).casefold() == wanted
+    ]
+
+
+def _wallii_fetch_snapshots_direct(services, player_name, region, since=None):
+    """Fetch solo-mode snapshots straight from Wallii's Supabase.
+
+    Only rows newer than `since` are fetched. Returns
+    (snapshots_for_region, regions_where_player_exists).
+    Raises ValueError if the player does not exist, WalliiUnavailableError
+    if Wallii cannot be reached.
+    """
+    player_ids = _wallii_lookup_player_ids(services, player_name)
+    if not player_ids:
+        raise ValueError("Player not found - check spelling and region.")
+    id_filter = "in.(" + ",".join(str(pid) for pid in player_ids) + ")"
+
+    def _pages(extra_params, select):
+        rows, offset = [], 0
+        while True:
+            batch = _wallii_get(services, "leaderboard_snapshots", [
+                ("select", select),
+                ("player_id", id_filter),
+                ("game_mode", "eq.0"),
+                *extra_params,
+                ("order", "snapshot_time.asc"),
+                ("limit", str(_WALLII_PAGE_SIZE)),
+                ("offset", str(offset)),
+            ])
+            rows.extend(batch)
+            if len(batch) < _WALLII_PAGE_SIZE:
+                return rows
+            offset += _WALLII_PAGE_SIZE
+
+    region_params = [("region", f"eq.{region.upper()}")]
+    if since:
+        region_params.append(("snapshot_time", f"gt.{since}"))
+    snapshots = _pages(region_params, "rating,snapshot_time,region,game_mode")
+
+    available_regions = [region.upper()] if snapshots else []
+    if not snapshots and not since:
+        other = _pages([], "region")
+        available_regions = sorted({str(r["region"]).upper() for r in other})
+    return snapshots, available_regions
+
+def fetch_and_calculate(services, player_name, region, season=None):
+    if season is None:
+        season = services.current_season
+    season_cfg = services.seasons[season]
+    season_start_str = season_cfg["start"]
+    season_end_str = season_cfg["end"]
+
+    if season != services.current_season:
+        if services.supabase_enabled:
+            cached, _, _ = _sb_get_cached_snapshots(services, player_name, region, season=season)
+            if cached and len(cached) >= 2:
+                return services.snapshots_to_games(cached, season_start_str=season_start_str), region, None
+        raise ValueError(f"No cached data found for season {season}.")
+
+    cached = None
+    cached_rank = None
+    if services.supabase_enabled:
+        cached, last_fetched, cached_rank = _sb_get_cached_snapshots(
+            services, player_name, region, season=season
+        )
+        if cached and len(cached) >= 2 and services.player_cache_fresh(last_fetched):
+            return services.snapshots_to_games(cached, season_start_str=season_start_str), region, cached_rank
+
+        snapshots = None
+    available_regions = []
+    if getattr(services, "use_direct_supabase", False):
+        since = max((s["snapshot_time"] for s in cached), default=None) if cached else None
+        try:
+            snapshots, available_regions = _wallii_fetch_snapshots_direct(
+                services, player_name, region, since=since
+            )
+        except WalliiUnavailableError:
+            # Wallii nere: använd cachen om den finns.
+            if cached and len(cached) >= 2:
+                return services.snapshots_to_games(cached, season_start_str=season_start_str), region, cached_rank
+            services.dlog("DEBUG direct Supabase failed, falling back to scraper")
+    if snapshots is None:
+        snapshots, available_regions = _fetch_snapshots_scrape(player_name, region, cached)
 
     current_rank = None
     if services.supabase_enabled:
