@@ -10,6 +10,7 @@ from urllib.parse import urlencode
 
 import requests
 from wa2_config import USE_DIRECT_SUPABASE
+from wa2_timing import timing
 
 class WalliiUnavailableError(Exception):
     """Raised when Wallii cannot provide a response for a cached player."""
@@ -46,6 +47,7 @@ def _merge_cached_and_fetched_snapshots(cached_snapshots, fetched_snapshots):
     )
 
 
+@timing(label="PROFILE cached snapshots query")
 def _sb_fetch_snapshots_range(services, player_name, region, date_from, date_to=None):
     """Fetch snapshots from Supabase for a date range."""
     player_name = player_name.lower()
@@ -79,6 +81,7 @@ def _sb_fetch_snapshots_range(services, player_name, region, date_from, date_to=
     return rows if rows else None
 
 
+@timing(label="PROFILE cached player data lookup")
 def _sb_get_cached_snapshots(services, player_name, region, season=None):
     """Return Supabase snapshots, last fetch time, and cached rank."""
     if season is None:
@@ -128,6 +131,7 @@ def _sb_get_cached_games(services, player_name, region, season=None):
     return services.snapshots_to_games(snapshots, season_start_str=season_start_str), cached_rank
 
 
+@timing(label="PROFILE save snapshots")
 def _sb_save_snapshots(services, player_name, region, snapshots, current_rank=None):
     """Save snapshots to Supabase in batches, then update player_cache."""
     player_name = player_name.lower()
@@ -141,7 +145,8 @@ def _sb_save_snapshots(services, player_name, region, snapshots, current_rank=No
         }
         for snapshot in snapshots
     ]
-    for index in range(0, len(rows), 100):
+    batch_size = 500
+    for index in range(0, len(rows), batch_size):
         requests.post(
             f"{services.supabase_url}/rest/v1/snapshots?on_conflict=player_name,region,snapshot_time",
             headers={
@@ -149,7 +154,7 @@ def _sb_save_snapshots(services, player_name, region, snapshots, current_rank=No
                 "Content-Type": "application/json",
                 "Prefer": "resolution=merge-duplicates,return=minimal",
             },
-            json=rows[index:index + 100],
+            json=rows[index:index + batch_size],
             timeout=30,
         ).raise_for_status()
     requests.post(
@@ -211,6 +216,7 @@ _WALLII_PAGE_SIZE = 1000
 _WALLII_RETRIES = 3
 
 
+@timing(label="PROFILE Wallii GET")
 def _wallii_get(services, table, params):
     """GET against Wallii's Supabase with retry/backoff."""
     url = f"{services.supabase_base}/rest/v1/{table}"
@@ -254,6 +260,7 @@ def _wallii_lookup_player_ids(services, player_name):
     ]
 
 
+@timing(label="PROFILE Wallii direct snapshots")
 def _wallii_fetch_snapshots_direct(services, player_name, region, since=None):
     """Fetch solo-mode snapshots straight from Wallii's Supabase.
 
@@ -295,6 +302,34 @@ def _wallii_fetch_snapshots_direct(services, player_name, region, since=None):
         available_regions = sorted({str(r["region"]).upper() for r in other})
     return snapshots, available_regions
 
+
+@timing(label="PROFILE current rank query")
+def _fetch_current_rank(services, player_name, region):
+    if not services.supabase_enabled:
+        return None
+    try:
+        day_start = services.latest_day_start(game_mode=0)
+        url = f"{services.supabase_base}/rest/v1/daily_leaderboard_stats"
+        query = urlencode([
+            ("select", "rank,players!inner(player_name)"),
+            ("region", f"eq.{region.upper()}"),
+            ("game_mode", "eq.0"),
+            ("day_start", f"eq.{day_start}"),
+            ("players.player_name", f"ilike.{player_name}"),
+            ("limit", "1"),
+        ])
+        response = requests.get(
+            f"{url}?{query}",
+            headers=services.supabase_headers_for_leaderboard(),
+            timeout=10,
+        )
+        rank_rows = response.json()
+        return int(rank_rows[0]["rank"]) if rank_rows else None
+    except Exception as error:
+        services.dlog("DEBUG rank lookup failed:", error)
+        return None
+
+
 def fetch_and_calculate(services, player_name, region, season=None):
     if season is None:
         season = services.current_season
@@ -334,29 +369,7 @@ def fetch_and_calculate(services, player_name, region, season=None):
     if snapshots is None:
         snapshots, available_regions = _fetch_snapshots_scrape(player_name, region, cached)
 
-    current_rank = None
-    if services.supabase_enabled:
-        try:
-            day_start = services.latest_day_start(game_mode=0)
-            url = f"{services.supabase_base}/rest/v1/daily_leaderboard_stats"
-            query = urlencode([
-                ("select", "rank,players!inner(player_name)"),
-                ("region", f"eq.{region.upper()}"),
-                ("game_mode", "eq.0"),
-                ("day_start", f"eq.{day_start}"),
-                ("players.player_name", f"ilike.{player_name}"),
-                ("limit", "1"),
-            ])
-            rank_response = requests.get(
-                f"{url}?{query}",
-                headers=services.supabase_headers_for_leaderboard(),
-                timeout=10,
-            )
-            rank_rows = rank_response.json()
-            if rank_rows:
-                current_rank = int(rank_rows[0]["rank"])
-        except Exception as error:
-            services.dlog("DEBUG rank lookup failed:", error)
+    current_rank = _fetch_current_rank(services, player_name, region)
 
     if not snapshots and available_regions and len(cached or []) < 2:
         other = ", ".join(r for r in sorted(available_regions) if r != region.upper())

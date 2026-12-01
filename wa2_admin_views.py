@@ -26,7 +26,7 @@ class AdminServices:
     sb_top_n: Callable[..., Any]
     split_player_link_names: Callable[..., Any]
     twitch_get_live_streams: Callable[..., Any]
-    yt_fetch_subscribers: Callable[..., Any]
+    yt_fetch_channels: Callable[..., Any]
     snapshots_to_games: Callable[..., Any]
     binned_weighted_curve: Callable[..., Any]
     compute_and_upsert: Callable[..., Any]
@@ -47,7 +47,7 @@ def render_admin_panel(services: AdminServices):
     _sb_top_n = services.sb_top_n
     _split_player_link_names = services.split_player_link_names
     _twitch_get_live_streams = services.twitch_get_live_streams
-    _yt_fetch_subscribers = services.yt_fetch_subscribers
+    _yt_fetch_channels = services.yt_fetch_channels
     _snapshots_to_games = services.snapshots_to_games
     binned_weighted_curve = services.binned_weighted_curve
     compute_and_upsert = services.compute_and_upsert
@@ -88,9 +88,9 @@ def render_admin_panel(services: AdminServices):
                         st.session_state.setdefault("player_link_display_names", {}).update({
                             player_name: _lnk_primary for player_name in _lnk_players
                         })
-                        _sb_fetch_player_links.clear()
+                        _cache_bust_toplists()
                         _twitch_get_live_streams.clear()
-                        _yt_fetch_subscribers.clear()
+                        _yt_fetch_channels.clear()
                         st.success(f"Saved links for {', '.join(_lnk_players)}.")
                         if not _saved_display_name:
                             st.warning("Saved aliases, but Supabase is missing the optional display_name column. Add it for Twitch/YouTube lists to always prefer the primary name.")
@@ -228,8 +228,7 @@ def render_admin_panel(services: AdminServices):
                             except Exception:
                                 _fail += 1
                         st.success(f"Updated {_ok} players. Failed: {_fail}.")
-                        _sb_fetch_all.clear()
-                        _sb_top_n.clear()
+                        _cache_bust_toplists()
                 except Exception as _fre:
                     st.error(str(_fre))
 

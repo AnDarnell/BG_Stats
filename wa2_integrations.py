@@ -8,6 +8,7 @@ import requests
 import streamlit as st
 
 from wa2_config import CURRENT_SEASON
+from wa2_timing import timing
 
 
 TWITCH_CLIENT_ID = st.secrets.get("TWITCH_CLIENT_ID", "")
@@ -41,7 +42,8 @@ def _twitch_get_token():
     except Exception:
         return None
 
-@st.cache_data(show_spinner=False, ttl=120, max_entries=5)
+@st.cache_data(show_spinner=False, ttl=300, max_entries=5)
+@timing
 def _twitch_get_live_streams(_services):
     """Returnerar lista med live-streams för spelare i player_links, sorterade efter viewer-antal."""
     _sb_fetch_player_links = _services.fetch_player_links
@@ -115,9 +117,10 @@ def _twitch_get_live_streams(_services):
     except Exception:
         return []
 
-@st.cache_data(show_spinner=False, ttl=3600, max_entries=5)
-def _yt_fetch_subscribers(_services):
-    """Returnerar lista med {player, youtube_url, nationality, subscribers} sorterad efter subscribers."""
+@st.cache_data(show_spinner=False, ttl=30 * 24 * 60 * 60, max_entries=5)
+@timing
+def _yt_fetch_channels(_services):
+    """Return linked YouTube channels with subscriber counts, cached for 30 days."""
     _sb_fetch_player_links = _services.fetch_player_links
     _latest_stats_by_player = _services.latest_stats_by_player
     _display_name_for_linked_players = _services.display_name_for_linked_players
@@ -142,46 +145,47 @@ def _yt_fetch_subscribers(_services):
     def _parse_yt_url(url):
         url = url.rstrip("/")
         if "/@" in url:
-            handle = url.split("/@")[-1]
-            return ("forHandle", f"@{handle}")
+            return ("forHandle", f"@{url.split('/@')[-1]}")
         if "/channel/" in url:
-            cid = url.split("/channel/")[-1]
-            return ("id", cid)
+            return ("id", url.split("/channel/")[-1])
         if "/user/" in url:
-            uname = url.split("/user/")[-1]
-            return ("forUsername", uname)
-        # Fallback: sista segmentet som handle (t.ex. youtube.com/Shadybunny)
+            return ("forUsername", url.split("/user/")[-1])
         last = url.split("/")[-1]
         if last and "youtube.com" in url:
             return ("forHandle", f"@{last}")
         return None
 
-    result = []
-    for player, row in entries:
+    def _fetch_one(item):
+        player, row = item
         parsed = _parse_yt_url(row["youtube_url"])
         if not parsed:
-            continue
+            return None
         param_key, param_val = parsed
         try:
-            r = requests.get(
+            response = requests.get(
                 "https://www.googleapis.com/youtube/v3/channels",
                 params={"part": "statistics,snippet", param_key: param_val, "key": YOUTUBE_API_KEY},
                 timeout=10,
             )
-            r.raise_for_status()
-            items = r.json().get("items", [])
+            response.raise_for_status()
+            items = response.json().get("items", [])
             if not items:
-                continue
-            subs = int(items[0]["statistics"].get("subscriberCount", 0))
-            result.append({
-                "player":      player,
+                return None
+            subscribers = int(items[0]["statistics"].get("subscriberCount", 0))
+            return {
+                "player": player,
                 "youtube_url": row["youtube_url"],
                 "nationality": row.get("nationality", ""),
-                "subscribers": subs,
-            })
+                "subscribers": subscribers,
+            }
         except Exception:
-            continue
-    result.sort(key=lambda x: x["subscribers"], reverse=True)
+            return None
+
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=min(8, len(entries))) as pool:
+        fetched = list(pool.map(_fetch_one, entries))
+    result = [item for item in fetched if item is not None]
+    result.sort(key=lambda item: item["subscribers"], reverse=True)
     return result
 
 @st.cache_data(ttl=3600, show_spinner=False, max_entries=20)

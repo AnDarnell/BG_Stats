@@ -3,6 +3,8 @@
 import json
 import re
 import time
+import functools
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urlencode
 
@@ -12,6 +14,7 @@ import streamlit as st
 
 from domain import stats as dstats
 from wa2_config import CURRENT_SEASON, DEBUG, PLAYER_STATS_TABLE, SEASONS, TOP_N
+from wa2_timing import timing
 
 
 SUPABASE_URL = st.secrets.get("SUPABASE_URL", "")
@@ -24,6 +27,7 @@ SUPABASE_KEY = (
 )
 SUPABASE_SERVICE_ROLE_KEY = st.secrets.get("SUPABASE_SERVICE_ROLE_KEY", "")
 SUPABASE_ENABLED = bool(SUPABASE_URL and SUPABASE_KEY)
+print("CHECK SUPABASE_ENABLED =", SUPABASE_ENABLED, flush=True)
 SUPABASE_HEADERS = {
     "apikey": SUPABASE_KEY,
     "Authorization": f"******",
@@ -73,6 +77,22 @@ def dlog(*args):
     if DEBUG:
         print(*args)
 
+def _timing(fn):
+    """Skriver tid och antal rader när DEBUG=True. Ändrar inget annat."""
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        t0 = time.perf_counter()
+        try:
+            result = fn(*args, **kwargs)
+            return result
+        finally:
+            ms = (time.perf_counter() - t0) * 1000
+            try:
+                n = len(result)
+            except Exception:
+                n = "?"
+            print(f"TIMING {fn.__name__}{args or ''}{kwargs or ''}: {ms:.0f} ms, {n} rader", flush=True)
+    return wrapper
 
 def _lb_init():
     if "toplists" not in st.session_state:
@@ -99,7 +119,11 @@ def _session_top_n(metric, n=TOP_N, higher_is_better=True):
 
 def _cache_bust_toplists():
     try:
+        _sb_load_startup_bundle.clear()
         _sb_fetch_all.clear()
+        _sb_current_rank_map.clear()
+        _sb_fetch_player_links.clear()
+        _sb_load_regression.clear()
         _sb_fetch_single_game_mmr_drops.clear()
         _sb_top_n.clear()
         _lb_top_mmr_players.clear()
@@ -144,6 +168,7 @@ def _sb_fetch_single_game_mmr_drops():
         offset += page_size
 
 
+@timing(label="PROFILE save single-game MMR drops")
 def _sb_save_single_game_mmr_drops(player_name, region, season, games):
     region = (region or "").upper()
     if region == "CN" or not games:
@@ -211,6 +236,7 @@ def _toplist_payload_fingerprint(payload):
     stable_payload = {k: v for k, v in payload.items() if k != "updated_at"}
     return json.dumps(stable_payload, sort_keys=True, default=str)
 
+@timing(label="PROFILE upsert leaderboard row")
 def _sb_upsert(region, player_name, record: dict):
     season = record.get("season")
     if season is None or season not in SEASONS:
@@ -279,17 +305,17 @@ def _sb_upsert(region, player_name, record: dict):
 
         r.raise_for_status()
         st.session_state[upsert_key] = payload_fingerprint
-        _cache_bust_toplists()
+        # Leaderboard data already has short TTLs; keep its warm cache on profile visits.
+        # The explicit refresh/admin actions clear it when an immediate refresh is needed.
 
     except Exception as e:
         if DEBUG:
             st.session_state["sb_upsert_status"] = ("ERROR", f"{type(e).__name__}: {e}"[:300])
         dlog("UPSERT ERROR:", e)
 
-@st.cache_data(show_spinner=False, ttl=300, max_entries=10)
-def _sb_fetch_all(season=CURRENT_SEASON):
+def _fetch_all_raw(season):
     if not SUPABASE_ENABLED:
-        return []
+        return [], None
     try:
         url = f"{SUPABASE_URL}/rest/v1/{PLAYER_STATS_TABLE}"
         rows = []
@@ -308,8 +334,7 @@ def _sb_fetch_all(season=CURRENT_SEASON):
                 },
                 timeout=10,
             )
-            if DEBUG:
-                st.session_state["sb_topn_status"] = (str(r.status_code), (r.text or "")[:200])
+            status = (str(r.status_code), (r.text or "")[:200])
             r.raise_for_status()
             batch = r.json()
             if not batch:
@@ -319,31 +344,102 @@ def _sb_fetch_all(season=CURRENT_SEASON):
                 break
             offset += page_size
 
-        return rows
-    except Exception as e:
-        if DEBUG:
-            st.session_state["sb_topn_status"] = ("ERROR", f"{type(e).__name__}: {e}"[:200])
-        return []
+        return rows, status
+    except Exception as error:
+        return [], ("ERROR", f"{type(error).__name__}: {error}"[:200])
 
-@st.cache_data(show_spinner=False, ttl=300, max_entries=5)
-def _sb_current_rank_map():
+
+def _fetch_rank_map_raw():
     if not SUPABASE_ENABLED:
         return {}
     try:
-        r = requests.get(
+        response = requests.get(
             f"{SUPABASE_URL}/rest/v1/player_cache",
             headers=SUPABASE_HEADERS,
             params={"select": "player_name,region,current_rank", "limit": "10000"},
             timeout=10,
         )
-        r.raise_for_status()
+        response.raise_for_status()
         return {
             (str(row.get("player_name", "")).lower(), str(row.get("region", "")).upper()): int(row["current_rank"])
-            for row in r.json()
+            for row in response.json()
             if row.get("player_name") and row.get("region") is not None and row.get("current_rank") is not None
         }
     except Exception:
         return {}
+
+
+def _fetch_player_links_raw():
+    if not SUPABASE_ENABLED:
+        return {}
+    for columns in (
+        "player_name,display_name,twitch_url,youtube_url,nationality",
+        "player_name,twitch_url,youtube_url,nationality",
+        "player_name,twitch_url,youtube_url",
+    ):
+        try:
+            response = requests.get(
+                f"{SUPABASE_URL}/rest/v1/player_links",
+                headers=SUPABASE_HEADERS,
+                params={"select": columns},
+                timeout=10,
+            )
+            response.raise_for_status()
+            return {row["player_name"].lower(): row for row in response.json()}
+        except Exception:
+            continue
+    return {}
+
+
+def _fetch_regression_raw(region):
+    try:
+        response = requests.get(
+            f"{SUPABASE_URL}/rest/v1/regression_cache",
+            headers=SUPABASE_HEADERS,
+            params={"region": f"eq.{region.upper()}", "select": "bx_json,by_json"},
+            timeout=10,
+        )
+        response.raise_for_status()
+        rows = response.json()
+        if not rows:
+            return None, None
+        return np.array(json.loads(rows[0]["bx_json"])), np.array(json.loads(rows[0]["by_json"]))
+    except Exception:
+        return None, None
+
+
+@st.cache_data(show_spinner=False, ttl=300, max_entries=1)
+def _sb_load_startup_bundle():
+    """Fetch independent leaderboard inputs concurrently on a cold cache."""
+    seasons = sorted(SEASONS)
+    with ThreadPoolExecutor(max_workers=min(8, len(seasons) + 3)) as pool:
+        season_futures = {season: pool.submit(_fetch_all_raw, season) for season in seasons}
+        rank_future = pool.submit(_fetch_rank_map_raw)
+        links_future = pool.submit(_fetch_player_links_raw)
+        regression_future = pool.submit(_fetch_regression_raw, "ALL")
+        season_results = {season: future.result() for season, future in season_futures.items()}
+        return {
+            "seasons": {season: result[0] for season, result in season_results.items()},
+            "statuses": {season: result[1] for season, result in season_results.items()},
+            "rank_map": rank_future.result(),
+            "player_links": links_future.result(),
+            "regression": regression_future.result(),
+        }
+
+
+@st.cache_data(show_spinner=False, ttl=300, max_entries=10)
+@_timing
+def _sb_fetch_all(season=CURRENT_SEASON):
+    bundle = _sb_load_startup_bundle()
+    status = bundle["statuses"].get(season)
+    if DEBUG and status:
+        st.session_state["sb_topn_status"] = status
+    return bundle["seasons"].get(season, [])
+
+@st.cache_data(show_spinner=False, ttl=300, max_entries=5)
+@_timing
+def _sb_current_rank_map():
+    return _sb_load_startup_bundle()["rank_map"]
 
 @st.cache_data(show_spinner=False, ttl=300, max_entries=300)
 def _country_flag(code):
@@ -353,21 +449,10 @@ def _country_flag(code):
     return f"<img src='https://flagcdn.com/16x12/{c}.png' alt='{code.upper()}' style='vertical-align:middle;margin-left:4px;border-radius:1px;'>"
 
 @st.cache_data(show_spinner=False, ttl=300, max_entries=5)
+@_timing
 def _sb_fetch_player_links():
     """Returns dict {player_name_lower: {twitch_url, youtube_url, nationality, display_name}}."""
-    for cols in ("player_name,display_name,twitch_url,youtube_url,nationality", "player_name,twitch_url,youtube_url,nationality", "player_name,twitch_url,youtube_url"):
-        try:
-            r = requests.get(
-                f"{SUPABASE_URL}/rest/v1/player_links",
-                headers=SUPABASE_HEADERS,
-                params={"select": cols},
-                timeout=10,
-            )
-            r.raise_for_status()
-            return {row["player_name"].lower(): row for row in r.json()}
-        except Exception:
-            continue
-    return {}
+    return _sb_load_startup_bundle()["player_links"]
 
 def _split_player_link_names(raw_names):
     """Parse admin input into unique lowercase player names."""
@@ -390,6 +475,7 @@ def _latest_stats_by_player():
         for player in rows_by_player
     }
 
+@_timing
 def _stats_rows_by_player():
     all_stats = []
     for season in sorted(SEASONS.keys()):
@@ -512,6 +598,7 @@ def _sb_cached_top_rank_players(region, n):
     return [row for row in r.json() if row.get("player_name") and row.get("current_rank") is not None]
 
 @st.cache_data(show_spinner=False, ttl=300, max_entries=50)
+@_timing
 def _lb_metric_rows(metric, higher_is_better, season, regions_key, top_players_key):
     regions = set(regions_key)
     top_players = set(top_players_key or ())
@@ -527,6 +614,7 @@ def _lb_metric_rows(metric, higher_is_better, season, regions_key, top_players_k
     return rows
 
 @st.cache_data(show_spinner=False, ttl=300, max_entries=10)
+@_timing
 def _lb_stats_by_player(season):
     return {r["player"].lower(): r for r in _sb_fetch_all(season=season) if r.get("player")}
 
@@ -590,6 +678,7 @@ def _latest_stats_update_label(season=CURRENT_SEASON):
     except Exception:
         return latest_ts
 
+@timing(label="PROFILE save opponent buckets")
 def _save_opp_buckets(player_name, region, games):
     if not SUPABASE_ENABLED or not games:
         return
@@ -618,8 +707,11 @@ def _save_opp_buckets(player_name, region, games):
         pass
 
 @st.cache_data(show_spinner=False, ttl=300, max_entries=20)
+@_timing
 def _sb_load_regression(region):
     """Load regression curve from Supabase. Returns (bx, by) or (None, None)."""
+    if region.upper() == "ALL":
+        return _sb_load_startup_bundle()["regression"]
     try:
         r = requests.get(
             f"{SUPABASE_URL}/rest/v1/regression_cache",
@@ -688,6 +780,7 @@ def _latest_day_start(game_mode=0):
     return data[0]["day_start"]
 
 @st.cache_data(show_spinner=False, ttl=120, max_entries=200)
+@_timing
 def fetch_neighbor_names(player_rank, region, day_start=None, n=5):
     """
     Returns neighbours around a given 1-indexed rank on Wallii leaderboard:

@@ -16,7 +16,15 @@ def apply_page_theme():
 
     st.markdown("""
     <style>
-    html, body, [class*="css"] { font-family: 'Georgia', serif; }
+    /* Streamlit's BaseWeb controls otherwise keep their own typography. */
+    .stApp input,
+    .stApp textarea,
+    .stApp [data-baseweb="select"] div,
+    .stApp [data-baseweb="select"] input,
+    .stApp [data-baseweb="radio"] label,
+    .stApp button {
+        font-weight: 400 !important;
+    }
     .stApp {
         background:
             radial-gradient(ellipse at 50% -12%, rgba(138, 78, 42, 0.22), transparent 58%),
@@ -51,9 +59,6 @@ def apply_page_theme():
     .st-key-lb_season_selector [data-baseweb="select"] div,
     .st-key-lb_season_selector [data-baseweb="select"] input {
         color: #f2e5cf !important;
-        font-family: Georgia, serif !important;
-        font-size: 0.95rem !important;
-        font-weight: 600 !important;
     }
     .st-key-lb_season_selector [data-baseweb="select"] svg {
         fill: #d4a843 !important;
@@ -73,6 +78,20 @@ def apply_page_theme():
         border: 1px solid #5a4432 !important;
         color: #f2e5cf !important;
         border-radius: 4px !important;
+    }
+    /* Select dropdowns render in a BaseWeb popover, outside the widget CSS. */
+    [data-baseweb="popover"] [role="listbox"] {
+        background-color: #2b201a !important;
+        border: 1px solid #5a4432 !important;
+    }
+    [data-baseweb="popover"] [role="option"] {
+        background-color: #2b201a !important;
+        color: #f2e5cf !important;
+    }
+    [data-baseweb="popover"] [role="option"]:hover,
+    [data-baseweb="popover"] [role="option"][aria-selected="true"] {
+        background-color: #493526 !important;
+        color: #fff3dc !important;
     }
     .stFormSubmitButton button, .stButton button, .stDownloadButton button {
         background-color: #161616 !important;
